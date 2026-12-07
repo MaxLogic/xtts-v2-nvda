@@ -1,4 +1,5 @@
 """The synth driver must tell the engine about cancellation without waiting for it."""
+import builtins
 import importlib.util
 import logging
 from pathlib import Path
@@ -189,6 +190,34 @@ class _LoadingHelper(_SlowEngine):
 
 
 class SynthSelectionTests(unittest.TestCase):
+    def test_a_helper_that_cannot_start_is_announced_and_replaced(self):
+        module, handler, patcher = load_driver()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(sys.modules.pop, "maxlogic_xtts_v2_under_test", None)
+        switched, spoken, played = [], [], []
+
+        class FailingHelper(_LoadingHelper):
+            def call_if_start_fails(self, callback):
+                self.on_failure = callback
+
+        engine = FailingHelper()
+        self.addCleanup(engine.loaded.set)
+        boundary = patch.dict(sys.modules, {
+            "core": types.SimpleNamespace(callLater=lambda delay, callback, *args: callback(*args)),
+            "ui": types.SimpleNamespace(message=spoken.append),
+        })
+        with boundary, patch.object(builtins, "_", lambda text: text, create=True), \
+                patch.object(module, "play_loading_sound", lambda kind, wait=False, logger=None: played.append(kind)), \
+                patch.object(module.SynthDriver, "_create_engine", lambda driver: engine):
+            driver = module.SynthDriver()
+            self.addCleanup(driver.terminate)
+            handler.getSynth = lambda: driver
+            handler.findAndSetNextSynth = switched.append
+            engine.on_failure("no Python")
+        self.assertEqual(switched, ["maxlogic_xtts_v2"])
+        self.assertIn("could not start", spoken[0])
+        self.assertNotIn("ready", played)
+
     def test_selecting_the_synth_does_not_wait_for_the_model(self):
         module, handler, patcher = load_driver()
         self.addCleanup(patcher.stop)

@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import shutil
@@ -13,6 +14,12 @@ try:
 	from ._paths import get_temp_dir, get_user_voice_dir
 except ImportError:
 	from _paths import get_temp_dir, get_user_voice_dir
+
+
+try:
+	from logHandler import log
+except ImportError:
+	log = logging.getLogger(__name__)
 
 
 VOICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -121,7 +128,12 @@ def _profile_payload_from_dir(profile_dir):
 	metadata_path = os.path.join(profile_dir, PROFILE_FILE_NAME)
 	metadata = {}
 	if os.path.isfile(metadata_path):
-		metadata = _load_json(metadata_path)
+		try:
+			metadata = _load_json(metadata_path)
+		except (OSError, ValueError) as error:
+			raise VoiceStoreError("Voice profile file cannot be read: %s. %s" % (metadata_path, error)) from error
+		if not isinstance(metadata, dict):
+			raise VoiceStoreError("Voice profile file is not a JSON object: %s" % metadata_path)
 	voice_id = _normalize_voice_id(metadata.get("voiceId") or os.path.basename(profile_dir))
 	reference_paths = _list_audio_files(profile_dir)
 	conditioning_path = _resolve_conditioning_file(profile_dir, metadata)
@@ -166,7 +178,8 @@ def discover_voice_records(package_root, fallback_roots):
 				continue
 			try:
 				record = _build_voice_record(profile_dir, source_name, root)
-			except VoiceStoreError:
+			except (VoiceStoreError, OSError, TypeError) as error:
+				log.warning("MaxLogic XTTS v2 skipped an unusable voice profile. path=%s error=%s", profile_dir, error)
 				continue
 			if record.voice_id not in records:
 				records[record.voice_id] = record
@@ -239,14 +252,20 @@ def _is_safe_archive_member(base_dir, member_name):
 
 def _extract_archive(archive_path):
 	temp_dir = tempfile.mkdtemp(dir=get_temp_dir(create=True))
-	with zipfile.ZipFile(archive_path, "r") as archive:
-		for member in archive.infolist():
-			if not _is_safe_archive_member(temp_dir, member.filename):
-				shutil.rmtree(temp_dir, ignore_errors=True)
-				raise VoiceStoreError("Archive contains an unsafe path: %s" % member.filename)
-			if member.is_dir():
-				continue
-			archive.extract(member, temp_dir)
+	try:
+		with zipfile.ZipFile(archive_path, "r") as archive:
+			for member in archive.infolist():
+				if not _is_safe_archive_member(temp_dir, member.filename):
+					raise VoiceStoreError("Archive contains an unsafe path: %s" % member.filename)
+				if member.is_dir():
+					continue
+				archive.extract(member, temp_dir)
+	except zipfile.BadZipFile as error:
+		shutil.rmtree(temp_dir, ignore_errors=True)
+		raise VoiceStoreError("The file is not a readable zip archive: %s" % archive_path) from error
+	except BaseException:
+		shutil.rmtree(temp_dir, ignore_errors=True)
+		raise
 	return temp_dir
 
 
@@ -313,9 +332,21 @@ def _prepare_staged_profile(source_path, source_type, install_note=None, extra_m
 		profile_dir, cleanup_root = _stage_profile_from_conditioning(source_path)
 	elif extension == ".zip":
 		cleanup_root = _extract_archive(source_path)
-		profile_dir = _find_profile_root(cleanup_root, source_path)
+		profile_dir = None
 	else:
 		raise VoiceStoreError("Unsupported XTTS voice file type: %s" % extension)
+	try:
+		if profile_dir is None:
+			profile_dir = _find_profile_root(cleanup_root, source_path)
+		metadata = _finish_staged_profile(profile_dir, source_path, source_type, install_note, extra_metadata, validate_conditioning)
+	except BaseException:
+		# The caller only learns of cleanup_root when this succeeds.
+		shutil.rmtree(cleanup_root, ignore_errors=True)
+		raise
+	return profile_dir, metadata, cleanup_root
+
+
+def _finish_staged_profile(profile_dir, source_path, source_type, install_note, extra_metadata, validate_conditioning):
 	record = _profile_payload_from_dir(profile_dir)
 	metadata = dict(record.metadata or {})
 	metadata.update(
@@ -332,7 +363,7 @@ def _prepare_staged_profile(source_path, source_type, install_note=None, extra_m
 	_write_json(os.path.join(profile_dir, PROFILE_FILE_NAME), metadata)
 	if validate_conditioning is not None and record.conditioning_path:
 		validate_conditioning(record.conditioning_path)
-	return profile_dir, metadata, cleanup_root
+	return metadata
 
 
 def install_voice_files(source_path, source_type, overwrite=False, install_note=None, extra_metadata=None, validate_conditioning=None):
@@ -388,10 +419,12 @@ def resolve_preview_reference_paths(source_path):
 		return record.reference_paths, None
 	if os.path.isfile(source_path) and os.path.splitext(source_path)[1].lower() == ".zip":
 		extracted_root = _extract_archive(source_path)
-		profile_dir = _find_profile_root(extracted_root, source_path)
-		record = _profile_payload_from_dir(profile_dir)
-		if not record.reference_paths:
+		try:
+			record = _profile_payload_from_dir(_find_profile_root(extracted_root, source_path))
+			if not record.reference_paths:
+				raise VoiceStoreError("This XTTS archive has no reference audio available for direct preview")
+		except BaseException:
 			shutil.rmtree(extracted_root, ignore_errors=True)
-			raise VoiceStoreError("This XTTS archive has no reference audio available for direct preview")
+			raise
 		return record.reference_paths, extracted_root
 	raise VoiceStoreError("Unsupported preview source: %s" % source_path)

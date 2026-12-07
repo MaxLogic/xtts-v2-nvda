@@ -61,6 +61,9 @@ from synthDrivers.maxlogic_xtts_v2._voice_store import (
 
 
 _preview_lock = threading.Lock()
+# Held around calls that wait for audio. Taken before _preview_lock, never while holding it.
+_preview_feed_lock = threading.Lock()
+_PREVIEW_SLICE_SECONDS = 0.1
 _preview_helper_lock = threading.Lock()
 _preview_generation = 0
 _preview_player = None
@@ -329,20 +332,53 @@ def _get_preview_player(sample_rate, channels=1, bits_per_sample=16):
 	return _preview_player
 
 
+def _feed_preview(audio_bytes, sample_rate, generation, channels=1, bits_per_sample=16, on_started=None):
+	"""Play audio in short slices. Returns False once this preview is stopped or replaced.
+
+	feed() blocks until the audio has nearly played. Stop runs on NVDA's main thread and takes
+	_preview_lock, so that lock is not held around it.
+	"""
+	frame_bytes = channels * bits_per_sample // 8
+	slice_bytes = max(1, int(sample_rate * _PREVIEW_SLICE_SECONDS)) * frame_bytes
+	for offset in range(0, len(audio_bytes), slice_bytes):
+		if generation != _preview_generation:
+			# Do not queue behind the newer preview: a stopped stream has to be read out to free the helper.
+			return False
+		with _preview_feed_lock:
+			with _preview_lock:
+				if generation != _preview_generation:
+					return False
+				player = _get_preview_player(sample_rate, channels=channels, bits_per_sample=bits_per_sample)
+			player.feed(audio_bytes[offset:offset + slice_bytes])
+			with _preview_lock:
+				if generation != _preview_generation:
+					# Stop arrived while this slice was being queued, so feed() may have started it anyway.
+					player.stop()
+					return False
+		if offset == 0 and on_started is not None:
+			wx.CallAfter(on_started)
+	return True
+
+
+def _wait_for_preview_end(generation):
+	"""Wait until the queued audio has played. Returns False when this preview was stopped or replaced."""
+	if generation != _preview_generation:
+		return False
+	with _preview_feed_lock:
+		with _preview_lock:
+			if generation != _preview_generation:
+				return False
+			player = _preview_player
+		if player is not None:
+			player.idle()
+	with _preview_lock:
+		return generation == _preview_generation
+
+
 def _play_preview_audio(audio_bytes, sample_rate, generation, on_playback_started=None):
-	with _preview_lock:
-		if generation != _preview_generation:
-			return "superseded"
-		player = _get_preview_player(sample_rate)
-		player.stop()
-		player.feed(audio_bytes)
-	if on_playback_started is not None:
-		wx.CallAfter(on_playback_started)
-	player.idle()
-	with _preview_lock:
-		if generation != _preview_generation:
-			return "superseded"
-	return "completed"
+	if not _feed_preview(audio_bytes, sample_rate, generation, on_started=on_playback_started):
+		return "superseded"
+	return "completed" if _wait_for_preview_end(generation) else "superseded"
 
 
 def _play_preview_stream(chunks, sample_rate, generation, cache_payload, on_playback_started=None):
@@ -352,33 +388,21 @@ def _play_preview_stream(chunks, sample_rate, generation, cache_payload, on_play
 	and the completed WAV is available for the next audition.
 	"""
 	parts = []
-	player = None
 	started = False
 	for chunk in chunks:
 		audio = bytes(chunk)
 		if not audio:
 			continue
 		parts.append(audio)
-		with _preview_lock:
-			if generation != _preview_generation:
-				continue
-			player = _get_preview_player(sample_rate)
-			if not started:
-				player.stop()
-			player.feed(audio)
-		if not started:
+		if _feed_preview(audio, sample_rate, generation, on_started=None if started else on_playback_started):
 			started = True
-			if on_playback_started is not None:
-				wx.CallAfter(on_playback_started)
 	if not parts:
 		raise RuntimeError("The speech engine returned an empty preview.")
 	try:
 		_write_preview_wav_cache(cache_payload, sample_rate, b"".join(parts))
 	except Exception:
 		log.warning("MaxLogic XTTS v2 preview WAV cache write failed", exc_info=True)
-	if player is not None and generation == _preview_generation:
-		player.idle()
-	return "completed" if generation == _preview_generation else "superseded"
+	return "completed" if _wait_for_preview_end(generation) else "superseded"
 
 
 def stop_preview():
@@ -394,11 +418,14 @@ def stop_preview():
 def close_preview_player():
 	global _preview_player
 	global _preview_player_format
-	with _preview_lock:
-		if _preview_player is not None:
-			_preview_player.close()
-			_preview_player = None
-			_preview_player_format = None
+	# Stopping first makes a feeding thread let go of _preview_feed_lock at once.
+	stop_preview()
+	with _preview_feed_lock:
+		with _preview_lock:
+			if _preview_player is not None:
+				_preview_player.close()
+				_preview_player = None
+				_preview_player_format = None
 
 
 def _cancel_preview_helper_release():
@@ -424,19 +451,34 @@ def _get_preview_helper(skip_prewarm=True):
 	global _preview_helper
 	_cancel_preview_helper_release()
 	with _preview_helper_lock:
-		if _preview_helper is not None:
-			return _preview_helper
-		_preview_helper = HelperEngineClient(_package_root(), log, skip_prewarm=skip_prewarm)
-		return _preview_helper
+		if _preview_helper is None:
+			_preview_helper = HelperEngineClient(_package_root(), log, skip_prewarm=skip_prewarm, defer_start=True)
+		helper = _preview_helper
+	# Starting takes up to a minute. No lock here, so that closing the helper, and NVDA exiting, need not wait.
+	wait_ready = getattr(helper, "wait_ready", None)
+	if wait_ready is not None:
+		try:
+			wait_ready()
+		except Exception:
+			with _preview_helper_lock:
+				if _preview_helper is helper:
+					_preview_helper = None
+			helper.close()
+			raise
+	return helper
 
 
-def close_preview_helper():
+def close_preview_helper(timeout=None):
+	"""timeout: seconds a running request may still take before the helper is killed; None waits for it."""
 	global _preview_helper
 	with _preview_helper_lock:
 		helper = _preview_helper
 		_preview_helper = None
 	if helper is not None:
-		helper.close()
+		if timeout is None:
+			helper.close()
+		else:
+			helper.close(timeout=timeout)
 
 
 def _invalidate_preview_helper(reason):
@@ -558,7 +600,8 @@ def run_runtime_setup():
 		"-File",
 		script,
 	]
-	result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
+	result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+		creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 	stdout = (result.stdout or "").strip()
 	stderr = (result.stderr or "").strip()
 	payload = {
@@ -800,31 +843,17 @@ def _play_source_wav_stream(source_path, start_ms, end_ms, generation, on_playba
 		started = False
 		while handle.tell() < end_frame:
 			for __ in range(buffer_chunks):
-				with _preview_lock:
-					if generation != _preview_generation:
-						return "superseded"
-					player = _get_preview_player(
-						sample_rate,
-						channels=channels,
-						bits_per_sample=sample_width * 8,
-					)
 				if handle.tell() >= end_frame:
 					break
 				frames_to_read = min(chunk_frames, end_frame - handle.tell())
 				audio_bytes = handle.readframes(frames_to_read)
 				if not audio_bytes:
 					break
-				with _preview_lock:
-					if generation != _preview_generation:
-						return "superseded"
-					player.feed(audio_bytes)
-				if not started:
-					started = True
-					if on_playback_started is not None:
-						wx.CallAfter(on_playback_started)
-			player.idle()
-		with _preview_lock:
-			if generation != _preview_generation:
+				if not _feed_preview(audio_bytes, sample_rate, generation, channels=channels,
+						bits_per_sample=sample_width * 8, on_started=None if started else on_playback_started):
+					return "superseded"
+				started = True
+			if not _wait_for_preview_end(generation):
 				return "superseded"
 		return "completed"
 
@@ -1128,11 +1157,12 @@ def play_installed_voice_sample(record, on_complete=None, preview_language=None,
 			wx.CallAfter(on_complete, status, error_message)
 
 	def _worker():
+		helper = None
 		try:
 			language = (preview_language or ((record.metadata or {}).get("language")) or "en")
 			text = get_sample_text(language) if sample_text is None else sample_text.strip()
 			if not text:
-				raise ValueError("Enter sample text to preview the voice.")
+				raise ValueError(_("Enter sample text to preview the voice."))
 			cache_payload = _build_installed_preview_cache_payload(record, language, text)
 			cached_preview = _read_preview_wav_cache(cache_payload)
 			if generation != _preview_generation:
@@ -1173,7 +1203,9 @@ def play_installed_voice_sample(record, on_complete=None, preview_language=None,
 			else:
 				_finish(status, None)
 		except Exception as error:
-			close_preview_helper()
+			if helper is not None:
+				# The loaded model takes up to a minute to bring back, so errors before it was used keep it.
+				close_preview_helper()
 			log.error(
 				"MaxLogic XTTS v2 installed voice preview failed. voice=%s source=%s",
 				record.voice_id,
@@ -1203,9 +1235,10 @@ def play_catalog_voice_sample(entry, on_complete=None, preview_language=None, on
 
 	def _worker():
 		temp_payload = None
+		helper = None
 		try:
 			if not entry.get("availableOnline", True):
-				raise RuntimeError("This profile is not available from the online catalog source.")
+				raise RuntimeError(_("This profile is not available from the online catalog source."))
 			language = preview_language or entry.get("language") or "en"
 			sample_text = get_sample_text(language)
 			cache_payload = _build_catalog_preview_cache_payload(entry, language, sample_text)
@@ -1216,29 +1249,14 @@ def play_catalog_voice_sample(entry, on_complete=None, preview_language=None, on
 			else:
 				temp_payload = download_catalog_voice_to_temp(entry)
 				sample_rate = 24000
-				try:
-					helper = _get_preview_helper(skip_prewarm=True)
-				except Exception as helper_error:
-					log.warning("MaxLogic XTTS v2 preview helper unavailable, using in-process preview: %s", helper_error)
-					from synthDrivers.maxlogic_xtts_v2._engine import XTTSV2Engine
-
-					engine = XTTSV2Engine(_package_root())
-					audio = engine.synthesize_preview_to_int16(
-						sample_text,
-						voice_path=temp_payload["path"],
-						language=language,
-						cache_key=cache_key,
-					)
-					engine.close()
-					audio_bytes = audio.tobytes()
-				else:
-					audio_bytes = helper.synthesize_preview_to_int16(
-						sample_text,
-						voice_path=temp_payload["path"],
-						language=language,
-						cache_key=cache_key,
-					).tobytes()
-					sample_rate = helper.sample_rate
+				helper = _get_preview_helper(skip_prewarm=True)
+				audio_bytes = helper.synthesize_preview_to_int16(
+					sample_text,
+					voice_path=temp_payload["path"],
+					language=language,
+					cache_key=cache_key,
+				).tobytes()
+				sample_rate = helper.sample_rate
 				try:
 					_write_preview_wav_cache(cache_payload, sample_rate, audio_bytes)
 				except Exception:
@@ -1259,7 +1277,8 @@ def play_catalog_voice_sample(entry, on_complete=None, preview_language=None, on
 			else:
 				_finish(status, None)
 		except Exception as error:
-			close_preview_helper()
+			if helper is not None:
+				close_preview_helper()
 			log.error(
 				"MaxLogic XTTS v2 preview failed. catalog=%s id=%s",
 				entry.get("catalog", "official"),

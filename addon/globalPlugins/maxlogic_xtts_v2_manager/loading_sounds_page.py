@@ -1,6 +1,7 @@
 """The Loading Sounds page: sounds for when the speech engine starts loading and when it is ready."""
 import os
 
+import addonHandler
 import gui
 from logHandler import log
 import nvwave
@@ -10,6 +11,8 @@ import wx
 from . import service
 from ._ui import StatusText
 
+
+addonHandler.initTranslation()
 
 PRODUCT = "XTTS"
 

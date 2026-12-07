@@ -2,10 +2,13 @@
 import math
 import threading
 
+import addonHandler
 import gui
 import ui
 import wx
 
+
+addonHandler.initTranslation()
 
 def show_modal(dialog):
 	if not hasattr(gui, "displayDialogAsModal"):

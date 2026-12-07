@@ -79,8 +79,12 @@ def load_cached_catalog(catalog_name):
 	cache_path = _catalog_cache_path(catalog_name)
 	if not os.path.isfile(cache_path):
 		return None
-	payload = _load_json(cache_path)
-	if payload.get("schemaVersion") != CATALOG_SCHEMA_VERSION:
+	try:
+		payload = _load_json(cache_path)
+	except (OSError, ValueError) as error:
+		log.warning("MaxLogic XTTS v2 ignored a damaged catalog cache. path=%s error=%s", cache_path, error)
+		return None
+	if not isinstance(payload, dict) or payload.get("schemaVersion") != CATALOG_SCHEMA_VERSION:
 		return None
 	payload["catalog"] = catalog_name
 	payload["source"] = "cache"

@@ -61,6 +61,7 @@ def load_ui(top):
         CallAfter=lambda fn, *args: _EventLoop.pending.append(lambda: fn(*args)),
     )
     patcher = patch.dict(sys.modules, {"wx": wx, "gui": types.SimpleNamespace(),
+        "addonHandler": types.SimpleNamespace(initTranslation=lambda: None),
         "ui": types.SimpleNamespace(message=lambda text: None)})
     patcher.start()
     spec = importlib.util.spec_from_file_location("maxlogic_xtts_v2_ui_under_test", UI_PATH)

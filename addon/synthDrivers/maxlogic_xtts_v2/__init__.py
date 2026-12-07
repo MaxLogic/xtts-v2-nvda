@@ -138,6 +138,26 @@ class SynthDriver(synthDriverHandler.SynthDriver):
 		if call_when_ready is not None and not call_when_ready(self._announce_ready):
 			# It became ready in the meantime.
 			self._loading_announcer.finish(wait=False)
+		call_if_start_fails = getattr(self._engine, "call_if_start_fails", None)
+		if call_if_start_fails is not None:
+			call_if_start_fails(self._report_start_failure)
+
+	def _report_start_failure(self, error):
+		"""The helper could not start. Runs on its start thread."""
+		self._loading_announcer.stop(wait=False)
+		try:
+			import core
+			core.callLater(0, self._leave_after_start_failure)
+		except Exception:
+			log.error("MaxLogic XTTS v2 could not report that its helper failed to start: %s", error, exc_info=True)
+
+	def _leave_after_start_failure(self):
+		"""Move NVDA to a synthesizer that works, then say why. This synth would stay silent."""
+		if getattr(self, "_terminated", False) or synthDriverHandler.getSynth() is not self:
+			return
+		synthDriverHandler.findAndSetNextSynth(self.name)
+		import ui
+		ui.message(_("MaxLogic XTTS v2 could not start, so NVDA switched to another synthesizer. See the NVDA log for details."))
 
 	def _announce_ready(self):
 		# This can run before __init__ has set _terminated.

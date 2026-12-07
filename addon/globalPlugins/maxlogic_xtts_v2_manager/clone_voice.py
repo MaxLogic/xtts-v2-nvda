@@ -1,4 +1,5 @@
 """Keyboard-first workflow for creating a voice from prepared recordings."""
+import addonHandler
 import ui
 import wx
 from logHandler import log
@@ -7,6 +8,8 @@ from . import service
 from ._ui import StatusText, NamedAccessible, run_busy, ButtonBusy
 from synthDrivers.maxlogic_xtts_v2._reference_coverage import balanced_style_seconds, style_seconds
 from synthDrivers.maxlogic_xtts_v2._voice_presets import CONDITIONING_PRESETS, GENERATION_PRESETS
+
+addonHandler.initTranslation()
 
 
 class CloneVoicePanel(wx.Panel):

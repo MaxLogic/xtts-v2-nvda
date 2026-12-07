@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest.mock import patch
@@ -105,6 +106,41 @@ class PreviewHelperLifecycleTests(unittest.TestCase):
         self.service.release_preview_helper_later(delay_seconds=0.2)
         self.service.prepare_preview_runtime_async()
         self.assertFalse(self.helper.closed.wait(0.5), "the helper was closed under a reopened manager")
+
+    def test_stop_does_not_wait_for_audio_being_queued(self):
+        feeding, stopped = threading.Event(), threading.Event()
+
+        class QueueFull(Player):
+            # nvwave's feed() waits until the audio has nearly played; stop() releases it.
+            def feed(self, data):
+                feeding.set()
+                stopped.wait(5)
+
+            def stop(self):
+                stopped.set()
+
+        completed = threading.Event()
+        outcomes = []
+        record = types.SimpleNamespace(voice_id="test", profile_path=None, metadata_path=None,
+            reference_paths=[], conditioning_path=None, metadata={}, source="user")
+        with patch.object(self.service.nvwave, "WavePlayer", QueueFull):
+            self.service.play_installed_voice_sample(record, sample_text="A long sample.",
+                on_complete=lambda status, error: (outcomes.append(status), completed.set()))
+            self.assertTrue(feeding.wait(4))
+            started = time.monotonic()
+            self.service.stop_preview()
+            self.assertLess(time.monotonic() - started, 1, "Stop waited on NVDA's main thread for the audio")
+            self.assertTrue(completed.wait(4))
+        self.assertEqual(outcomes, ["superseded"])
+
+    def test_a_rejected_sample_keeps_the_loaded_model(self):
+        completed = threading.Event()
+        record = types.SimpleNamespace(voice_id="test", profile_path=None, metadata_path=None,
+            reference_paths=[], conditioning_path=None, metadata={}, source="user")
+        self.service.play_installed_voice_sample(record, sample_text="  ",
+            on_complete=lambda status, error: completed.set())
+        self.assertTrue(completed.wait(4))
+        self.assertFalse(self.helper.closed.is_set(), "empty sample text threw the model away")
 
     def test_voice_switcher_requires_the_exact_addon_to_be_usable(self):
         addon = types.SimpleNamespace(name="maxlogicVoiceSwitcher")

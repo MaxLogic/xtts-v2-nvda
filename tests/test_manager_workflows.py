@@ -48,6 +48,7 @@ class ManagerWorkflowTests(unittest.TestCase):
             "ButtonBusy", "DeferredPanel", "StatusText", "load_async", "remember_focus",
             "report_loading", "restore_focus", "run_busy")})
         modules = {
+            "addonHandler": types.SimpleNamespace(initTranslation=lambda: None),
             package: types.ModuleType(package), package + ".service": self.service,
             package + ".clone_voice": types.SimpleNamespace(CloneVoicePanel=Control),
             package + ".loading_sounds_page": types.SimpleNamespace(LoadingSoundsPanel=Control),
@@ -62,6 +63,13 @@ class ManagerWorkflowTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location(package + ".voice_manager", root / "voice_manager.py")
         self.manager = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.manager)
+
+    def test_unusable_time_values_name_the_expected_format(self):
+        self.assertEqual(self.manager._parse_timecode("1.5"), 1500)
+        self.assertEqual(self.manager._parse_timecode("1:02"), 62000)
+        for value in ("abc", "nan", "inf", "1:2:3:4"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "hh:mm:ss"):
+                self.manager._parse_timecode(value)
 
     def panel(self, name):
         cls = getattr(self.manager, name)

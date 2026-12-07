@@ -21,7 +21,7 @@ class HelperRequestInterrupted(RuntimeError):
 class HelperEngineClient(object):
 	sample_rate = 24000
 
-	def __init__(self, package_root, logger, helper_mode="synth", skip_prewarm=False, wait_until_ready=True):
+	def __init__(self, package_root, logger, helper_mode="synth", skip_prewarm=False, wait_until_ready=True, defer_start=False):
 		self.package_root = package_root
 		self.logger = logger
 		self.helper_mode = helper_mode
@@ -44,6 +44,11 @@ class HelperEngineClient(object):
 		self._closed = False
 		self._ready = threading.Event()
 		self._ready_callbacks = []
+		self._start_error = None
+		self._start_failure_callbacks = []
+		if defer_start:
+			# The owner calls wait_ready() once it has stored the client, so that it can close a loading helper.
+			return
 		if wait_until_ready:
 			self._start(skip_prewarm=bool(skip_prewarm))
 		else:
@@ -54,12 +59,39 @@ class HelperEngineClient(object):
 	def _start_in_background(self, skip_prewarm):
 		try:
 			with self._io_lock:
-				self._start_locked(skip_prewarm=skip_prewarm)
+				# A request that got here first has started the helper already. Starting again would leak it.
+				self._ensure_running_locked()
 				# Requests wait on _io_lock, so these run before any of them.
 				self._run_ready_callbacks()
 		except Exception as error:
-			if not self._closed:
-				self.logger.warning("MaxLogic XTTS v2 helper failed to start: %s", error)
+			if self._closed:
+				return
+			self.logger.warning("MaxLogic XTTS v2 helper failed to start: %s", error)
+			with self._state_lock:
+				self._start_error = str(error)
+				callbacks, self._start_failure_callbacks = self._start_failure_callbacks, []
+			for callback in callbacks:
+				try:
+					callback(str(error))
+				except Exception:
+					self.logger.warning("MaxLogic XTTS v2 helper start failure callback failed", exc_info=True)
+
+	def call_if_start_fails(self, callback):
+		"""Run callback(error) if the background start fails. Runs it at once when it has failed already."""
+		with self._state_lock:
+			error = self._start_error
+			if error is None:
+				self._start_failure_callbacks.append(callback)
+				return
+		callback(error)
+
+	def wait_ready(self):
+		"""Start the helper if needed and return once it can take requests."""
+		process = self._process
+		if self._ready.is_set() and process is not None and process.poll() is None:
+			return
+		with self._io_lock:
+			self._ensure_running_locked()
 
 	@property
 	def is_ready(self):
@@ -164,6 +196,10 @@ class HelperEngineClient(object):
 					creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
 					env=self._build_launch_env(skip_prewarm=skip_prewarm),
 				)
+				if self._closed:
+					# close() ran before there was a process to end. Do not sit through the model load.
+					self._process.kill()
+					raise RuntimeError("MaxLogic XTTS v2 helper client is closed")
 				self._stderr_thread = threading.Thread(target=self._drain_stderr, args=(self._process,), daemon=True)
 				self._stderr_thread.start()
 				ready = self._read_message()
@@ -228,6 +264,14 @@ class HelperEngineClient(object):
 			except Exception:
 				self.logger.warning("Ignored non-JSON helper stdout line: %r", line[:200])
 
+	def _read_response(self, request_id):
+		"""The reply to request_id. Replies left over from an abandoned stream are dropped."""
+		while True:
+			response = self._read_message()
+			if response.get("id") in (None, request_id):
+				return response
+			self.logger.warning("Ignored out-of-order XTTS helper response: %s", response.get("type"))
+
 	def _send_line(self, process, payload):
 		with self._write_lock:
 			process.stdin.write(json.dumps(payload) + "\n")
@@ -246,7 +290,7 @@ class HelperEngineClient(object):
 				self._request_interrupted = False
 			try:
 				self._send_line(self._process, payload)
-				response = self._read_message()
+				response = self._read_response(payload["id"])
 				if not response.get("ok"):
 					self.logger.warning("XTTS helper request failed. op=%s error=%s", payload.get("op"), response.get("error"))
 					raise RuntimeError(response.get("error", "Unknown helper error"))
@@ -440,15 +484,23 @@ class HelperEngineClient(object):
 			return []
 		return [text]
 
-	def close(self):
+	def close(self, timeout=None):
+		"""Stop the helper. timeout: seconds a running request may still take; None waits for it to end."""
 		self._closed = True
 		process = self._process
-		if process is not None and not self._ready.is_set():
+		if process is not None:
 			# Still loading, and the start holds _io_lock until the model is ready. End it now.
-			try:
-				process.kill()
-			except Exception:
-				pass
+			kill = not self._ready.is_set()
+			if not kill and timeout is not None:
+				if self._io_lock.acquire(timeout=timeout):
+					self._io_lock.release()
+				else:
+					kill = True
+			if kill:
+				try:
+					process.kill()
+				except Exception:
+					pass
 		self._stop_process()
 
 	def _stop_process(self):

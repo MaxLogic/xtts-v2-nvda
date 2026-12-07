@@ -1,10 +1,12 @@
 # coding: utf-8
 
 from datetime import datetime
+import math
 import os
 import threading
 import time
 
+import addonHandler
 import gui
 from logHandler import log
 import ui
@@ -21,6 +23,8 @@ from .clone_voice import CloneVoicePanel
 from .loading_sounds_page import LoadingSoundsPanel
 from ._ui import ButtonBusy, DeferredPanel, StatusText, load_async, remember_focus, report_loading, restore_focus, run_busy
 
+
+addonHandler.initTranslation()
 
 GENDER_FILTERS = [
 	("all", _("All genders")),
@@ -120,11 +124,6 @@ def _parse_timecode(value):
 	text = (value or "").strip()
 	if not text:
 		raise ValueError(_("Enter a time value."))
-	if ":" not in text:
-		seconds = float(text)
-		if seconds < 0:
-			raise ValueError(_("Time values cannot be negative."))
-		return int(round(seconds * 1000.0))
 	parts = text.split(":")
 	if len(parts) > 3:
 		raise ValueError(_("Use hh:mm:ss, mm:ss, or seconds."))
@@ -132,11 +131,9 @@ def _parse_timecode(value):
 		parts = [float(part) for part in parts]
 	except ValueError:
 		raise ValueError(_("Use hh:mm:ss, mm:ss, or seconds."))
-	if len(parts) == 2:
-		minutes, seconds = parts
-		hours = 0.0
-	else:
-		hours, minutes, seconds = parts
+	if not all(math.isfinite(part) for part in parts):
+		raise ValueError(_("Use hh:mm:ss, mm:ss, or seconds."))
+	hours, minutes, seconds = [0.0] * (3 - len(parts)) + parts
 	if min(hours, minutes, seconds) < 0:
 		raise ValueError(_("Time values cannot be negative."))
 	total_seconds = (hours * 3600.0) + (minutes * 60.0) + seconds
@@ -352,6 +349,8 @@ class InstalledVoicesPanel(wx.Panel):
 		self.refresh_entries()
 		self._on_change()
 		if error_message:
+			# The installer's whole output is in the log. The end of it names the failure.
+			error_message = "\n".join(error_message.strip().splitlines()[-12:])
 			gui.messageBox(
 				_("XTTS setup failed.\nSee NVDA's log for details.\n{error}").format(error=error_message),
 				_("XTTS setup failed"),
@@ -1079,10 +1078,16 @@ class CatalogVoicesPanel(wx.Panel):
 
 				self._run_busy(_("Overwriting selected voices..."), _overwrite_pass, button=self.download_button)
 
-		refresh = self._run_busy(_("Refreshing voices..."), lambda: service.refresh_active_synth(
-			reason="%s-batch-install" % self._catalog_name,
-			preferred_voice=(installed or overwritten)[0].voice_id if (installed or overwritten) else None,
-		), button=self.download_button)
+		refresh_error = None
+		try:
+			refresh = self._run_busy(_("Refreshing voices..."), lambda: service.refresh_active_synth(
+				reason="%s-batch-install" % self._catalog_name,
+				preferred_voice=(installed or overwritten)[0].voice_id if (installed or overwritten) else None,
+			), button=self.download_button)
+		except Exception as error:
+			log.exception("MaxLogic XTTS v2 catalog voices installed but runtime refresh failed")
+			refresh_error = str(error)
+			refresh = {"restartRequired": True}
 		self._checked_ids = {entry["id"] for entry, error in failures}
 		self._on_change()
 
@@ -1097,11 +1102,13 @@ class CatalogVoicesPanel(wx.Panel):
 			message_lines.append(_("Skipped {count} already-installed voices.").format(count=len(duplicates)))
 		if failures:
 			message_lines.append(_("Failed to install {count} voices. See NVDA's log for details.").format(count=len(failures)))
+		if refresh_error:
+			message_lines.append(_("The active synthesizer could not be refreshed: {error}").format(error=refresh_error))
 		if refresh.get("restartRequired"):
 			message_lines.append(_("Restart NVDA to refresh the current synth."))
 		if not message_lines:
 			message_lines.append(_("No voice changes were applied."))
-		title = _("Voice download complete") if not failures else _("Voice download completed with issues")
+		title = _("Voice download complete") if not failures and not refresh_error else _("Voice download completed with issues")
 		ui.message(title)
 		gui.messageBox("\n".join(message_lines), title, wx.OK | wx.ICON_INFORMATION)
 
@@ -1579,10 +1586,16 @@ class HuggingFaceSearchPanel(wx.Panel):
 
 				self._run_busy(_("Overwriting selected Hugging Face voices..."), _overwrite_pass, button=self.install_button)
 
-		refresh = self._run_busy(_("Refreshing voices..."), lambda: service.refresh_active_synth(
-			reason="huggingface-batch-install",
-			preferred_voice=(installed or overwritten)[0].voice_id if (installed or overwritten) else None,
-		), button=self.install_button)
+		refresh_error = None
+		try:
+			refresh = self._run_busy(_("Refreshing voices..."), lambda: service.refresh_active_synth(
+				reason="huggingface-batch-install",
+				preferred_voice=(installed or overwritten)[0].voice_id if (installed or overwritten) else None,
+			), button=self.install_button)
+		except Exception as error:
+			log.exception("MaxLogic XTTS v2 Hugging Face voices installed but runtime refresh failed")
+			refresh_error = str(error)
+			refresh = {"restartRequired": True}
 		self._checked_ids = {entry["id"] for entry, error in failures}
 		self._on_change()
 
@@ -1595,11 +1608,13 @@ class HuggingFaceSearchPanel(wx.Panel):
 			message_lines.append(_("Skipped {count} already-installed voices.").format(count=len(duplicates)))
 		if failures:
 			message_lines.append(_("Failed to install {count} voices. See NVDA's log for details.").format(count=len(failures)))
+		if refresh_error:
+			message_lines.append(_("The active synthesizer could not be refreshed: {error}").format(error=refresh_error))
 		if refresh.get("restartRequired"):
 			message_lines.append(_("Restart NVDA to refresh the current synth."))
 		if not message_lines:
 			message_lines.append(_("No voice changes were applied."))
-		title = _("Voice installation complete") if not failures else _("Voice installation completed with issues")
+		title = _("Voice installation complete") if not failures and not refresh_error else _("Voice installation completed with issues")
 		ui.message(title)
 		gui.messageBox("\n".join(message_lines), title, wx.OK | wx.ICON_INFORMATION)
 
