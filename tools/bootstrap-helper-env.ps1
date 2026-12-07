@@ -14,13 +14,12 @@ if (-not (Test-Path $canonicalScript)) {
     throw "Canonical bootstrap script not found: $canonicalScript"
 }
 
-$arguments = @(
-    "-PythonVersion", $PythonVersion,
-    "-Provider", $Provider,
-    "-VenvPath", $VenvPath
-)
-if ($Recreate) {
-    $arguments += "-Recreate"
+# A hashtable binds by name. Array splatting would bind these by position.
+$arguments = @{
+    PythonVersion = $PythonVersion
+    Provider = $Provider
+    VenvPath = $VenvPath
+    Recreate = $Recreate
 }
 
 & $canonicalScript @arguments

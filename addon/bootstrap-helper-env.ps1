@@ -20,6 +20,15 @@ $venvRoot = Join-Path $addonRoot $VenvPath
 $helperPython = Join-Path $venvRoot "Scripts\python.exe"
 $modelName = if ($env:MAXLOGIC_XTTS_V2_MODEL_NAME) { $env:MAXLOGIC_XTTS_V2_MODEL_NAME } else { "tts_models/multilingual/multi-dataset/xtts_v2" }
 
+function Assert-LastCommand {
+    param(
+        [string]$Message
+    )
+
+    # $ErrorActionPreference does not stop on a failing program, only its exit code tells.
+    if ($LASTEXITCODE -ne 0) { throw "$Message (exit code $LASTEXITCODE)" }
+}
+
 function Get-PythonLauncher {
     param(
         [string]$PythonVersion
@@ -102,6 +111,7 @@ if ((Test-Path $helperPython) -and -not $Recreate) {
     $launcherArgs = @($launcher.arguments)
     Write-Host "Creating helper venv at $venvRoot using $($launcher.command) $($launcher.arguments -join ' ')"
     & $launcher.command @launcherArgs -m venv $venvRoot
+    Assert-LastCommand "Could not create the XTTS helper environment."
 }
 
 & $helperPython -m pip install --upgrade pip setuptools wheel
@@ -122,6 +132,7 @@ switch ($resolvedProvider) {
 
 Write-Host "Installing the pinned PyTorch runtime for provider '$resolvedProvider'"
 & $helperPython -m pip install --upgrade "torch==2.11.0" "torchaudio==2.11.0" --index-url $torchIndexUrl
+Assert-LastCommand "Could not install PyTorch."
 
 Write-Host "Installing the pinned Coqui TTS helper runtime"
 # Coqui 0.27 uses coqpit-config; the original coqpit distribution conflicts with it.
@@ -155,6 +166,7 @@ if os.path.isfile(model_path) and os.path.getsize(model_path) == 0:
 
 TTS(model_name, gpu=False)
 '@ | & $helperPython -
+Assert-LastCommand "Could not prepare the XTTS v2 model."
 
 Write-Host "Verifying XTTS helper runtime"
 @'
@@ -172,6 +184,7 @@ payload = {
 }
 print(json.dumps(payload))
 '@ | & $helperPython -
+Assert-LastCommand "The XTTS helper runtime does not work."
 
 Write-Host ""
 Write-Host "Helper environment ready."
