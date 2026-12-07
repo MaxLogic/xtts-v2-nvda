@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- If the speech helper cannot start, NVDA switches to another synthesizer and says so. Before, "Still loading, please wait" repeated forever and nothing was spoken.
+- Stopping a sample, starting another one or closing the manager no longer freezes NVDA until the sample has nearly finished playing.
+- Exiting NVDA no longer waits for the manager's speech engine to finish loading, or for more than 2 seconds for a running sample or cloning job.
+- A helper that was started twice at the same moment no longer leaves a second copy of the model in memory.
+- A sample that was interrupted no longer makes the next voice reload or cache request fail.
+- One damaged voice profile no longer hides all voices; it is skipped and named in the NVDA log.
+- A damaged catalog cache is ignored and downloaded again instead of blocking the catalog.
+- A sample that fails because of the sample text or a download keeps the loaded model.
+- Catalog samples no longer try to load XTTS inside NVDA when the helper cannot start; the real cause is reported.
+- Opening the voice manager again brings the open window to the front instead of opening a second one.
+- If voices were installed but the active synthesizer could not be refreshed, the result message says so.
+- A failed runtime setup shows the end of the installer's output instead of all of it, and no longer reports success when creating the environment, installing PyTorch or preparing the model failed. The setup no longer opens a console window.
+- `tools\bootstrap-helper-env.ps1` works again; it passed its options in the wrong places.
+- Invalid time values on the audio pages name the accepted formats.
+- Rejected voice archives no longer leave temporary folders behind.
+- All voice manager pages look up add-on translations.
+- The readme gives the real conditioning defaults (30 and 4 seconds) and says that the manager's helper stops 10 minutes after the manager closes.
+
 ## 0.2.0
 
 - Clone Voice now has a Delete installed voice button for removing bad clones; the existing Installed Voices action uses the same clear deletion wording.

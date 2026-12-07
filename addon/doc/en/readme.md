@@ -74,7 +74,7 @@ By default the helper uses the Coqui model name `tts_models/multilingual/multi-d
 
 Normal NVDA speech cancellation stops current audio without restarting the XTTS helper. This keeps the warmed CUDA runtime available for the next utterance; the helper is closed when the synth is terminated or NVDA switches away from it.
 
-Selecting `MaxLogic XTTS v2`, or starting NVDA with it, does not wait for the model. NVDA lists the installed voices at once and plays a short "Loading X T T S" announcement. Every 10 seconds while it is still loading, "Still loading, please wait" plays. Speech sent while the model loads waits, and "X T T S is ready" plays before it starts. Turn these sounds off or replace them on the Loading Sounds page of the voice manager.
+Selecting `MaxLogic XTTS v2`, or starting NVDA with it, does not wait for the model. NVDA lists the installed voices at once and plays a short "Loading X T T S" announcement. Every 10 seconds while it is still loading, "Still loading, please wait" plays. Speech sent while the model loads waits, and "X T T S is ready" plays before it starts. Turn these sounds off or replace them on the Loading Sounds page of the voice manager. If the speech helper cannot start, NVDA switches to another synthesizer and says so; the NVDA log names the cause.
 
 XTTS is still a large neural voice-cloning model, so uncached text needs the model, unlike classic screen-reader synths. With the pinned helper runtime on an NVIDIA GPU, it generates speech about three times faster than it plays, streams it as it is generated, and serves repeated UI text from the persistent speech cache. If a different helper runtime does not report streaming support, the add-on falls back to full-buffer synthesis.
 
@@ -172,7 +172,7 @@ Use **Open voice folder** (`Alt+O`) to open the selected profile's containing fo
 
 The **Page status** field reports loading for the selected tab. NVDA announces loading and completion while the manager is active.
 
-Opening the manager starts loading XTTS in a background thread if its preview helper is not already running. You can select recordings while it loads and close the manager without waiting for startup. The loaded helper remains available for later cloning and synthesis until NVDA exits. Background loading does not generate a test sentence.
+Opening the manager starts loading XTTS in a background thread if its preview helper is not already running. You can select recordings while it loads and close the manager without waiting for startup. The loaded helper remains available for later cloning and samples while the manager is open, and is stopped 10 minutes after you close it. Background loading does not generate a test sentence.
 
 Installed-voice previews are cached as complete WAV files under `%APPDATA%\nvda\maxlogicXTTSv2\cache\preview-wav`. A replay with the same voice files, sample text, and language uses that file without starting the speech model. Changing the voice files or preview language produces a new cache entry. The first uncached preview still needs to load the XTTS model; after startup it streams audio as it becomes available. If playback is stopped, generation may finish in the background to complete the cached sample.
 
@@ -211,8 +211,8 @@ Choose **Delete installed voice** (Alt+O) to remove a cloned or other user-insta
 Reference volume normalization is optional and off by default. **Show advanced settings** reveals:
 
 - **Maximum seconds per recording** (default 30): how much of each recording XTTS reads.
-- **Total conditioning seconds** (default 6): how much of the joined recordings is used for GPT conditioning.
-- **Conditioning chunk seconds** (default 6): chunk size within that conditioning audio; it must not exceed the total.
+- **Total conditioning seconds** (default 30): how much of the joined recordings is used for GPT conditioning.
+- **Conditioning chunk seconds** (default 4): chunk size within that conditioning audio; it must not exceed the total.
 
 Longer values do not guarantee better results. These settings affect voice conditioning; they are not speaking-speed or synthesis-temperature controls. Model startup can take tens of seconds. Cloning runs in a worker while a spinner appears on its button. NVDA announces completion using the current voice. The dialog grows to fit the cloning controls, including advanced settings. On a smaller screen, advanced settings open in a separate fitted dialog. After saving, the profile appears in Installed, where its folder can be opened.
 
